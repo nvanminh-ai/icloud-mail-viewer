@@ -1,10 +1,9 @@
-import os, unittest, threading, time
+import os, unittest, threading
 from unittest.mock import patch
 import app
 
 class Tests(unittest.TestCase):
     def setUp(self):
-
         self.env=patch.dict(os.environ,dict(VIEW_TOKEN='secret',ICLOUD_EMAIL='a',ICLOUD_APP_PASSWORD='b',ICLOUD_EMAIL_2='c',ICLOUD_APP_PASSWORD_2='d'),clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -15,8 +14,11 @@ class Tests(unittest.TestCase):
         self.c.login.return_value=('OK',[])
         self.c.select.return_value=('OK',[b'1200'])
         self.c.response.return_value=('UIDVALIDITY',[b'12'])
-        self.c.uid.side_effect=lambda op,*args: ('OK',[b'91 92']) if op=='SEARCH' else self.c.fetch.return_value
-        self.c.fetch.return_value=('OK',[(b'1 (UID 91 BODY',b'Delivered-To: Test@example.org\r\nSubject: Hello\r\n\r\n'),(b'2 (UID 92 BODY',b'To: other@example.org\r\n\r\n')])
+        def uid_side_effect(op,*args):
+            if op=='SEARCH':
+                return ('OK',[b'91 92'])
+            return ('OK',[(b'1 (UID 91 BODY',b'To: Test@example.org\r\nSubject: Hello\r\n\r\n'),(b'2 (UID 92 BODY',b'To: other@example.org\r\n\r\n')])
+        self.c.uid.side_effect=uid_side_effect
 
     def post(self,i=1,**kw):
         return self.client.post('/api/'+str(i),headers={'Authorization':'Bearer secret'},json=kw or {'targets':['test@example.org']})
@@ -30,13 +32,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/1',json={}).status_code,401)
         self.c.login.assert_not_called()
 
-    def test_batch(self):
+    def test_uid_search_and_fetch_only_matches(self):
         r=self.post().json
-        self.assertEqual(self.c.fetch.call_args.args[0],'701:1200')
-        self.assertEqual(r['cursor'],700)
+        self.c.fetch.assert_not_called()
+        search_call, fetch_call=self.c.uid.call_args_list
+        self.assertEqual(search_call.args[0],'SEARCH')
+        self.assertEqual(fetch_call.args[0],'FETCH')
+        self.assertEqual(fetch_call.args[1],'92,91')
+        self.assertIn('BODY.PEEK',fetch_call.args[2])
         self.assertEqual([x['uid'] for x in r['rows']],['91'])
-        self.assertIn('BODY.PEEK', self.c.fetch.call_args.args[1])
-        self.c.uid.assert_not_called()
+
+    def test_empty_search_skips_fetch(self):
+        self.c.uid.side_effect=lambda op,*args: ('OK',[None])
+        r=self.post().json
+        self.assertEqual(r['rows'],[])
+        self.assertEqual(self.c.uid.call_count,1)
+        self.c.fetch.assert_not_called()
 
     def test_html(self):
         self.c.uid.side_effect=None
@@ -47,9 +58,10 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.post(uid='1:*').status_code,400)
         self.assertEqual(self.post(targets=[]).status_code,400)
 
-    def test_empty(self):
+    def test_empty_mailbox(self):
         self.c.select.return_value=('OK',[b'0'])
         self.assertEqual(self.post().json['rows'],[])
+        self.c.uid.assert_not_called()
         self.c.fetch.assert_not_called()
 
     def test_timeout_isolated(self):
@@ -78,34 +90,9 @@ class Tests(unittest.TestCase):
         del os.environ['ICLOUD_EMAIL_2'],os.environ['ICLOUD_APP_PASSWORD_2']
         self.assertEqual(self.post(2).status_code,503)
 
-    def test_old_mail(self):
-        self.c.select.return_value=('OK',[b'34952'])
-        self.c.fetch.return_value=('OK',[(b'1 (UID 23 BODY',b'X-Original-Recipient: rfc822; TEST@example.org\r\n\r\n')])
-        r=self.post(targets=['test@example.org'],cursor=452,version='12').json
-        self.assertEqual(r['cursor'],0)
-        self.assertEqual(self.c.fetch.call_args.args[0],'1:452')
-        self.assertEqual(r['rows'][0]['uid'],'23')
-
-    def test_cursor(self):
-        for bad in (-1,True,'1:*',0):
-            self.assertEqual(self.post(targets=['test@example.org'],cursor=bad,version='12').status_code,400)
-
     def test_stale(self):
-        self.assertEqual(self.post(targets=['test@example.org'],cursor=123,version='13').status_code,502)
-        self.c.fetch.assert_not_called()
+        self.assertEqual(self.post(targets=['test@example.org'],version='13').status_code,502)
+        self.c.uid.assert_not_called()
 
     def test_no_substring(self):
         self.assertEqual(self.post(targets=['est@example.org']).json['rows'],[])
-
-    def test_pages_cover_mailbox(self):
-        self.c.select.return_value=('OK',[b'34952'])
-        with patch('app.ssl.create_default_context'):
-            end=None
-            high=34952
-            for _ in range(70):
-                r=self.post(targets=['test@example.org'],cursor=end,version='12').json
-                low=max(1,high-499)
-                self.assertEqual(self.c.fetch.call_args.args[0],f'{low}:{high}')
-                end=r['cursor']
-                high=low-1
-            self.assertEqual(end,0)

@@ -16,61 +16,46 @@ async function call(i,token,data){
 function error(e){
   return e.name==='TimeoutError'?'Quá 25 giây. Hãy thử lại.':e.name==='SyntaxError'?'Máy chủ chưa sẵn sàng.':e.message
 }
-async function box(i,token,targets){
-  const s=add(boxes,'section','')
-  add(s,'h2','Hộp thư '+i)
-  const state=add(s,'p','Đang kết nối…')
-  let cursor,version,total,scanned=0,skipped=0,stopped=false
-  const seen=new Set(), found=new Set()
-  const stop=add(s,'button','Dừng quét')
-  stop.onclick=()=>{stopped=true;stop.disabled=true;stop.textContent='Đang dừng…'}
-  async function scan(){
-   stopped=false
-   stop.hidden=false
-   stop.disabled=false
-   stop.textContent='Dừng quét'
-   more.hidden=true
-   try{
-    do{
-     if(!s.isConnected)return false
-     const d=await call(i,token,{targets,cursor,version})
-     total??=d.total
-     version=d.version
-     cursor=d.cursor
-     scanned+=d.scanned
-     skipped+=d.skipped||0
-     for(const row of d.rows){
-      if(seen.has(row.uid))continue
-      seen.add(row.uid)
-      row.recipients.forEach(t=>found.add(t))
-      const a=add(s,'article','')
-      const b=add(a,'button',row.subject||'(Không có tiêu đề)')
-      add(a,'p',row.sender+' → '+row.recipients.join(', ')+' · '+row.date)
-      b.onclick=async()=>{
-        const old=a.querySelector('pre')
-        if(old){old.remove();return}
-        clearTimeout(timer)
-        auto.checked=false
-        b.disabled=true
-        const pre=add(a,'pre','Đang đọc…')
-        try{
-          const m=await call(i,token,{uid:row.uid,version:d.version})
-          pre.textContent=(m.text||'Thư không có nội dung văn bản.')+(m.partial?'\n[Chỉ hiển thị phần đầu]':'')
-        }catch(e){pre.textContent=error(e);pre.onclick=()=>pre.remove()}
-        finally{b.disabled=false}
-      }
-    }
-     state.textContent=seen.size+' thư khớp · Đã đọc '+scanned+'/'+total+' header'+(skipped?' · Bỏ qua '+skipped+' thư':'')
-    }while(cursor&&!stopped&&!targets.every(t=>found.has(t)))
-    more.hidden=!cursor
-    if(cursor)state.textContent+=stopped?' · Đã dừng':' · Đã tìm thấy'
-    return true
-   }catch(e){state.textContent=error(e);more.hidden=false;return false}
-   finally{stop.hidden=true}
+function renderRow(s,token,row){
+  const a=add(s,'article','')
+  const b=add(a,'button',row.subject||'(Không có tiêu đề)')
+  add(a,'p',row.sender+' → '+row.recipients.join(', ')+' · '+row.date)
+  b.onclick=async()=>{
+    const old=a.querySelector('pre')
+    if(old){old.remove();return}
+    clearTimeout(timer)
+    auto.checked=false
+    b.disabled=true
+    const pre=add(a,'pre','Đang đọc…')
+    try{
+      const m=await call(row.box,token,{uid:row.uid,version:row.version})
+      pre.textContent=(m.text||'Thư không có nội dung văn bản.')+(m.partial?'\n[Chỉ hiển thị phần đầu]':'')
+    }catch(e){pre.textContent=error(e);pre.onclick=()=>pre.remove()}
+    finally{b.disabled=false}
   }
-  const more=add(s,'button','Tiếp tục quét')
-  more.onclick=()=>{clearTimeout(timer);auto.checked=false;found.clear();scan()}
-  return scan()
+}
+async function searchAll(token,targets){
+  const s=add(boxes,'section','')
+  const state=add(s,'p','Đang tìm thư trên iCloud IMAP…')
+  const outcomes=await Promise.allSettled([1,2].map(async i=>{
+    const d=await call(i,token,{targets})
+    return {box:i,version:d.version,total:d.total||0,rows:d.rows||[]}
+  }))
+  const ok=[], errs=[]
+  for(const o of outcomes){
+    if(o.status==='fulfilled')ok.push(o.value)
+    else errs.push(error(o.reason))
+  }
+  if(!ok.length){
+    state.textContent=errs[0]||'Không tìm được thư.'
+    return false
+  }
+  const total=ok.reduce((sum,x)=>sum+x.total,0)
+  const rows=ok.flatMap(x=>x.rows.map(r=>({...r,box:x.box,version:x.version})))
+  rows.sort((a,b)=>(Date.parse(b.date)||0)-(Date.parse(a.date)||0)||Number(b.uid)-Number(a.uid))
+  for(const row of rows)renderRow(s,token,row)
+  state.textContent=(rows.length?`Tìm thấy ${rows.length} thư`:'Không tìm thấy thư khớp')+` · Tổng ${total} thư`
+  return true
 }
 function schedule(){
   clearTimeout(timer)
@@ -92,8 +77,8 @@ form.onsubmit=async e=>{
   busy=submit.disabled=true
   status.textContent='Đang tra cứu…'
   try{
-    const results=await Promise.all([1,2].map(i=>box(i,token,targets)))
-    status.textContent=(results.includes(false)?'Có lỗi · ':'Đã cập nhật · ')+new Date().toLocaleTimeString('vi-VN')
-    if(!results.includes(true))auto.checked=false
+    const ok=await searchAll(token,targets)
+    status.textContent=(ok?'Đã cập nhật · ':'Có lỗi · ')+new Date().toLocaleTimeString('vi-VN')
+    if(!ok)auto.checked=false
   }finally{busy=submit.disabled=false;submit.textContent='Làm mới';schedule()}
 }

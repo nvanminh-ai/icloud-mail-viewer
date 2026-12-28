@@ -48,7 +48,24 @@ def parse_headers(data):
             continue
     return sorted(rows,key=lambda r:int(r['uid']),reverse=True)
 
-def read_box(i, uid, version, end=None):
+def search_uids(c, targets):
+    limit = max(1, int(os.getenv('FETCH_LIMIT', '100')))
+    uids = set()
+    for target in targets:
+        quoted = f'"{target}"'
+        try:
+            data = checked(c.uid('SEARCH', None, 'OR', 'TO', quoted, 'OR', 'CC', quoted, 'BCC', quoted))
+            chunks = data
+        except (imaplib.IMAP4.error, ValueError):
+            chunks = []
+            for field in ('TO', 'CC', 'BCC'):
+                chunks.extend(checked(c.uid('SEARCH', None, field, quoted)))
+        for part in chunks:
+            if part:
+                uids.update(x for x in part.decode().split() if x.isdigit())
+    return sorted(uids, key=int, reverse=True)[:limit]
+
+def read_box(i, uid, version, targets=None):
     start = time.monotonic()
     user, password = credentials(i)
     def stage(name):
@@ -78,16 +95,21 @@ def read_box(i, uid, version, end=None):
             if body and body.get_content_subtype()=='html':
                 content = plain(content)
             return dict(text=content, partial=len(raw)>=262144)
-        stage('headers')
         if version and version != current:
             raise ValueError('stale')
-        high = min(total,end) if end else total
-        low = max(1,high-499)
-        data = checked(c.fetch(f'{low}:{high}', f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])')) if high else []
+        if not total:
+            stage('done')
+            return dict(rows=[], version=current, total=0, scanned=0)
+        stage('search')
+        matched_uids = search_uids(c, targets or [])
+        if not matched_uids:
+            stage('done')
+            return dict(rows=[], version=current, total=total, scanned=0)
+        stage('headers')
+        data = checked(c.uid('FETCH', ','.join(matched_uids), f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])'))
         rows = parse_headers(data)
         stage('done')
-        return dict(rows=rows,version=current,total=total,cursor=low-1,
-                    scanned=len(rows), skipped=high-low+1-len(rows))
+        return dict(rows=rows, version=current, total=total, scanned=len(rows))
     finally:
         try:
             c.shutdown()
@@ -132,9 +154,6 @@ def api(i):
             abort(400)
     elif not isinstance(targets,list) or not 1<=len(targets)<=20 or not all(isinstance(t,str) and len(t)<=254 and re.fullmatch(r'[a-zA-Z0-9._%+~-]+@[a-zA-Z0-9.-]+',t) for t in targets):
         abort(400)
-    end = payload.get('cursor')
-    if end is not None and (type(end) is not int or not 0<end<=4294967295 or not version.isdigit()):
-        abort(400)
     lock = (read_locks if uid else locks)[i-1]
     if not lock.acquire(False):
         return {'error':'Hộp thư đang bận. Thử lại sau ít giây.'},429
@@ -143,7 +162,7 @@ def api(i):
             if uid:
                 return read_box(i,uid,version)
             wanted = frozenset(t.lower() for t in targets)
-            result = read_box(i,'',version,end)
+            result = read_box(i,'',version,targets)
             result['rows'] = [dict(row,recipients=sorted(wanted.intersection(row['recipients'])))
                               for row in result['rows'] if wanted.intersection(row['recipients'])]
             return result
