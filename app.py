@@ -49,13 +49,28 @@ def parse_headers(data):
 def search_box(client, targets):
     ids = set()
     for target in sorted(targets):
-        terms = [f'HEADER {key} "{target}"' for key in FIELDS.split()[:-3]]
-        query = 'OR ' * (len(terms)-1) + ' '.join(terms)
-        data = checked(client.uid('SEARCH', None, query))
-        found = sorted({int(x) for x in (data[0] or b'').split() if x.isdigit()})
-        ids.update(found[-50:])
+        # Some IMAP servers reject deeply nested OR expressions.
+        found = set()
+        accepted = 0
+        for key in ('TO','CC','HEADER Delivered-To','HEADER X-Original-To',
+                    'HEADER Envelope-To','HEADER X-Envelope-To','HEADER Resent-To'):
+            try:
+                status, data = client.uid('SEARCH', None, key, f'"{target}"')
+            except imaplib.IMAP4.abort:
+                raise
+            except imaplib.IMAP4.error:
+                status = 'BAD'
+            if status != 'OK':
+                app.logger.warning('search unsupported key=%s', key)
+                continue
+            accepted += 1
+            found.update(int(x) for x in (data[0] or b'').split() if x.isdigit())
+        if not accepted:
+            raise ValueError('search refused')
+        ids.update(sorted(found)[-50:])
     if not ids:
         return []
+    app.logger.info('matched candidates=%d',len(ids))
     return checked(client.uid('FETCH', ','.join(map(str, sorted(ids))),
                               f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])'))
 

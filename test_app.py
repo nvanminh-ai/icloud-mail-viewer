@@ -37,8 +37,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(r['scanned'],1200)
         self.assertEqual(self.c.uid.call_args.args[1],'91,92')
         self.post(targets=['other@example.org'])
-        self.assertEqual(self.c.uid.call_count,4)
-        self.assertIn('HEADER Delivered-To "test@example.org"',self.c.uid.call_args_list[0].args[2])
+        self.assertEqual(self.c.uid.call_count,16)
+        self.assertEqual(self.c.uid.call_args_list[2].args[2:],('HEADER Delivered-To','"test@example.org"'))
         self.c.select.assert_called_with('INBOX',readonly=True)
 
     def test_html(self):
@@ -84,7 +84,7 @@ class Tests(unittest.TestCase):
     def test_no_hits(self):
         self.c.uid.side_effect=lambda *a: ('OK',[b''])
         self.assertEqual(self.post().json['rows'],[])
-        self.assertEqual(self.c.uid.call_count,1)
+        self.assertEqual(self.c.uid.call_count,7)
 
     def test_invalid_search(self):
         self.assertEqual(self.post(targets=['a"b@example.org']).status_code,400)
@@ -94,3 +94,17 @@ class Tests(unittest.TestCase):
         self.c.uid.side_effect=lambda op,*a: ('OK',[b' '.join(str(i).encode() for i in range(1,101))]) if op=='SEARCH' else ('OK',[])
         self.post()
         self.assertEqual(self.c.uid.call_args.args[1],','.join(map(str,range(51,101))))
+
+    def test_partial_support(self):
+        def server(op,*args):
+            if op=='FETCH':
+                return self.c.fetch.return_value
+            if args[1]=='TO':
+                return ('OK',[b'91'])
+            return ('NO',[b'unsupported'])
+        self.c.uid.side_effect=server
+        self.assertEqual(self.post().json['rows'][0]['uid'],'91')
+
+    def test_search_refused(self):
+        self.c.uid.side_effect=lambda *a: ('NO',[b'unsupported'])
+        self.assertEqual(self.post().status_code,502)
