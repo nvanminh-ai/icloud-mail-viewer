@@ -1,0 +1,78 @@
+import os, unittest, threading, time
+from unittest.mock import patch
+import app
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        app.cache.clear()
+        self.env=patch.dict(os.environ,dict(VIEW_TOKEN='secret',ICLOUD_EMAIL='a',ICLOUD_APP_PASSWORD='b',ICLOUD_EMAIL_2='c',ICLOUD_APP_PASSWORD_2='d'),clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.client=app.app.test_client()
+        mock=patch('app.imaplib.IMAP4_SSL')
+        self.c=mock.start().return_value
+        self.addCleanup(mock.stop)
+        self.c.login.return_value=('OK',[])
+        self.c.select.return_value=('OK',[b'1200'])
+        self.c.response.return_value=('UIDVALIDITY',[b'12'])
+        self.c.fetch.return_value=('OK',[(b'1 (UID 91 BODY',b'Delivered-To: Test@example.org\r\nSubject: Hello\r\n\r\n'),(b'2 (UID 92 BODY',b'To: other@example.org\r\n\r\n')])
+
+    def post(self,i=1,**kw):
+        return self.client.post('/api/'+str(i),headers={'Authorization':'Bearer secret'},json=kw or {'targets':['test@example.org']})
+
+    def test_pages(self):
+        for path in ['/','/healthz','/static/app.js','/static/style.css']:
+            with self.client.get(path) as r:
+                self.assertEqual(r.status_code,200)
+
+    def test_unauthorized(self):
+        self.assertEqual(self.client.post('/api/1',json={}).status_code,401)
+        self.c.login.assert_not_called()
+
+    def test_batch_and_cache(self):
+        r=self.post().json
+        self.assertEqual([x['uid'] for x in r['rows']],['91'])
+        self.assertEqual(self.post(targets=['other@example.org']).json['rows'][0]['uid'],'92')
+        self.assertEqual(self.c.fetch.call_count,1)
+        self.assertEqual(self.c.fetch.call_args.args[0],'1101:1200')
+        self.c.uid.assert_not_called()
+        self.c.select.assert_called_with('INBOX',readonly=True)
+
+    def test_html(self):
+        self.c.uid.return_value=('OK',[(b'1',b'Content-Type: text/html\r\n\r\n<script>alert(1)</script><b>Hello</b>')])
+        self.assertEqual(self.post(uid='91',version='12').json['text'],'Hello')
+
+    def test_invalid(self):
+        self.assertEqual(self.post(uid='1:*').status_code,400)
+        self.assertEqual(self.post(targets=[]).status_code,400)
+
+    def test_empty(self):
+        self.c.select.return_value=('OK',[b'0'])
+        self.assertEqual(self.post().json['rows'],[])
+        self.c.fetch.assert_not_called()
+
+    def test_timeout_isolated(self):
+        release=threading.Event()
+        def slow(i,*args):
+            if i==1: release.wait(2)
+            return dict(rows=[],version='12',total=0)
+        with patch.object(app,'LIMIT',0.1),patch.object(app,'read_box',slow):
+            try:
+                self.assertEqual(self.post().status_code,504)
+                self.assertEqual(self.post().status_code,429)
+                self.assertEqual(self.post(2).status_code,200)
+            finally:
+                release.set()
+                self.assertTrue(app.locks[0].acquire(timeout=1))
+                app.locks[0].release()
+
+    def test_login_error(self):
+        self.c.login.side_effect=ValueError('private')
+        r=self.post()
+        self.assertEqual(r.status_code,502)
+        self.assertNotIn(b'private',r.data)
+        self.c.shutdown.assert_called_once()
+
+    def test_optional_second(self):
+        del os.environ['ICLOUD_EMAIL_2'],os.environ['ICLOUD_APP_PASSWORD_2']
+        self.assertTrue(self.post(2).json['disabled'])

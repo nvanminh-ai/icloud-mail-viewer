@@ -1,78 +1,15 @@
-# Mail Viewer cho iCloud Hide My Email
+# Mail Viewer
+Ứng dụng cá nhân. Người có VIEW_TOKEN có quyền đọc cả hai hộp thư theo UID. Chỉ dùng riêng, qua HTTPS. Dùng mã dài ngẫu nhiên, không dùng chung với mật khẩu iCloud. Không đưa bí mật vào Git.
 
-Web nay dung dung mo hinh trong tai lieu ban dua:
+## Render
+Đưa nội dung thư mục này vào gốc repo hoặc đặt Root Directory tương ứng. Tạo Web Service Python mới hoặc dùng Blueprint render.yaml. Giữ dịch vụ Node cũ cho tới khi kiểm thử xong. Chọn gói phù hợp trước khi tạo.
+- Python 3.13.9. Build bằng pip install -r requirements.txt
+- Start bằng gunicorn --workers 1 --threads 6 --bind 0.0.0.0:$PORT app:app
+- Environment bắt buộc gồm VIEW_TOKEN, ICLOUD_EMAIL, ICLOUD_APP_PASSWORD (mật khẩu dành riêng cho ứng dụng).
+- Hộp thứ hai cần ICLOUD_EMAIL_2 và ICLOUD_APP_PASSWORD_2. MAILBOX mặc định INBOX.
+- Health check /healthz chỉ kiểm tra web. Tìm một địa chỉ có thư gần đây và mở thử thư để xác minh IMAP. Xem stage trong Logs nếu lỗi.
 
-Web giao dien -> nhap email an + `VIEW_TOKEN` -> backend kiem tra token -> backend dang nhap IMAP iCloud bang app-specific password -> doc `INBOX` -> loc thu co chua email an -> tra ket qua ra web.
-
-Luu y: chi nen dung cho hop thu iCloud cua chinh ban. Khong lam web bat nguoi khac nhap Apple ID, mat khau, hoac app-specific password.
-
-## Cai dat
-
-```powershell
-npm install
-Copy-Item .env.example .env
-```
-
-Sua `.env`:
-
-```env
-ICLOUD_EMAIL=yourname@icloud.com
-ICLOUD_APP_PASSWORD=abcd-efgh-ijkl-mnop
-VIEW_TOKEN=123456
-PORT=3000
-FETCH_LIMIT=100
-MAILBOX=INBOX
-```
-
-`ICLOUD_APP_PASSWORD` tao tai `account.apple.com`.
-
-## Chay web
-
-```powershell
-npm start
-```
-
-Mo:
-
-```text
-http://localhost:3000
-```
-
-Nhap vi du:
-
-```text
-cattle.mixes_4u+q0f4lm@icloud.com
-```
-
-Backend se dang nhap vao `ICLOUD_EMAIL`, doc thu moi nhat trong `INBOX`, roi loc header `To`, `Cc`, `Bcc`, `Delivered-To`, `X-Original-To`... co chua alias Hide My Email.
-
-## Cau hinh
-
-- `ICLOUD_EMAIL`: mail iCloud chinh.
-- `ICLOUD_APP_PASSWORD`: app-specific password cua Apple.
-- `VIEW_TOKEN`: ma bao ve web.
-- `PORT`: cong web, mac dinh `3000`.
-- `FETCH_LIMIT`: so thu moi nhat can quet, mac dinh `100`.
-- `MAILBOX`: mailbox can doc, mac dinh `INBOX`.
-
-## Endpoint `/logs`
-
-Neu can dien vao mot tool khac co o `WORKER API URL`, co the dung URL Render:
-
-```text
-https://TEN-SERVICE.onrender.com/logs
-```
-
-`VIEW_TOKEN` dien dung ma da dat tren Render.
-
-Endpoint `/logs` ho tro cac cach gui token:
-
-```text
-GET /logs?mail=alias@icloud.com&token=VIEW_TOKEN
-GET /logs?emails=alias@icloud.com&token=VIEW_TOKEN
-POST /logs
-Authorization: Bearer VIEW_TOKEN
-X-View-Token: VIEW_TOKEN
-```
-
-`/logs` yeu cau `mail` hoac `emails`. Neu thieu, endpoint se tra ve `mail is required`.
+## Chạy trên máy
+Cài Python 3.13, chạy python -m pip install Flask==3.1.3 và python -m unittest -v. Đặt biến môi trường như trên trong terminal, chạy python app.py rồi mở http://127.0.0.1:8080. Không cần Gunicorn trên Windows.
+## Giới hạn
+Chỉ dò header người nhận của 100 thư mới nhất, có thể bỏ sót bí danh nếu thư chuyển tiếp không giữ địa chỉ. Cache header trong RAM 12 giây. Chỉ tải tối đa 256 KiB đầu mỗi thư khi mở, nên thư lớn có thể thiếu nội dung. Không hiển thị ảnh hay tệp đính kèm. Tự làm mới tắt khi mở thư. API trả lỗi sau 18 giây, tác vụ IMAP có thể còn chạy tới khi socket đóng. Trình duyệt chờ 25 giây, có thể cần thử lại khi Render khởi động nguội.
