@@ -4,7 +4,7 @@ import app
 
 class Tests(unittest.TestCase):
     def setUp(self):
-        app.cache.clear()
+
         self.env=patch.dict(os.environ,dict(VIEW_TOKEN='secret',ICLOUD_EMAIL='a',ICLOUD_APP_PASSWORD='b',ICLOUD_EMAIL_2='c',ICLOUD_APP_PASSWORD_2='d'),clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -30,16 +30,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/1',json={}).status_code,401)
         self.c.login.assert_not_called()
 
-    def test_batch_and_cache(self):
+    def test_batch(self):
         r=self.post().json
+        self.assertEqual(self.c.fetch.call_args.args[0],'701:1200')
+        self.assertEqual(r['cursor'],700)
         self.assertEqual([x['uid'] for x in r['rows']],['91'])
-        self.assertEqual(self.post(targets=['other@example.org']).json['rows'][0]['uid'],'92')
-        self.assertEqual(r['scanned'],1200)
-        self.assertEqual(self.c.uid.call_args.args[1],'91,92')
-        self.post(targets=['other@example.org'])
-        self.assertEqual(self.c.uid.call_count,16)
-        self.assertEqual(self.c.uid.call_args_list[2].args[2:],('HEADER Delivered-To','"test@example.org"'))
-        self.c.select.assert_called_with('INBOX',readonly=True)
+        self.assertIn('BODY.PEEK', self.c.fetch.call_args.args[1])
+        self.c.uid.assert_not_called()
 
     def test_html(self):
         self.c.uid.side_effect=None
@@ -81,30 +78,34 @@ class Tests(unittest.TestCase):
         del os.environ['ICLOUD_EMAIL_2'],os.environ['ICLOUD_APP_PASSWORD_2']
         self.assertEqual(self.post(2).status_code,503)
 
-    def test_no_hits(self):
-        self.c.uid.side_effect=lambda *a: ('OK',[b''])
-        self.assertEqual(self.post().json['rows'],[])
-        self.assertEqual(self.c.uid.call_count,7)
+    def test_old_mail(self):
+        self.c.select.return_value=('OK',[b'34952'])
+        self.c.fetch.return_value=('OK',[(b'1 (UID 23 BODY',b'X-Original-Recipient: rfc822; TEST@example.org\r\n\r\n')])
+        r=self.post(targets=['test@example.org'],cursor=452,version='12').json
+        self.assertEqual(r['cursor'],0)
+        self.assertEqual(self.c.fetch.call_args.args[0],'1:452')
+        self.assertEqual(r['rows'][0]['uid'],'23')
 
-    def test_invalid_search(self):
-        self.assertEqual(self.post(targets=['a"b@example.org']).status_code,400)
-        self.c.uid.assert_not_called()
+    def test_cursor(self):
+        for bad in (-1,True,'1:*',0):
+            self.assertEqual(self.post(targets=['test@example.org'],cursor=bad,version='12').status_code,400)
 
-    def test_limit_per_target(self):
-        self.c.uid.side_effect=lambda op,*a: ('OK',[b' '.join(str(i).encode() for i in range(1,101))]) if op=='SEARCH' else ('OK',[])
-        self.post()
-        self.assertEqual(self.c.uid.call_args.args[1],','.join(map(str,range(51,101))))
+    def test_stale(self):
+        self.assertEqual(self.post(targets=['test@example.org'],cursor=123,version='13').status_code,502)
+        self.c.fetch.assert_not_called()
 
-    def test_partial_support(self):
-        def server(op,*args):
-            if op=='FETCH':
-                return self.c.fetch.return_value
-            if args[1]=='TO':
-                return ('OK',[b'91'])
-            return ('NO',[b'unsupported'])
-        self.c.uid.side_effect=server
-        self.assertEqual(self.post().json['rows'][0]['uid'],'91')
+    def test_no_substring(self):
+        self.assertEqual(self.post(targets=['est@example.org']).json['rows'],[])
 
-    def test_search_refused(self):
-        self.c.uid.side_effect=lambda *a: ('NO',[b'unsupported'])
-        self.assertEqual(self.post().status_code,502)
+    def test_pages_cover_mailbox(self):
+        self.c.select.return_value=('OK',[b'34952'])
+        with patch('app.ssl.create_default_context'):
+            end=None
+            high=34952
+            for _ in range(70):
+                r=self.post(targets=['test@example.org'],cursor=end,version='12').json
+                low=max(1,high-499)
+                self.assertEqual(self.c.fetch.call_args.args[0],f'{low}:{high}')
+                end=r['cursor']
+                high=low-1
+            self.assertEqual(end,0)

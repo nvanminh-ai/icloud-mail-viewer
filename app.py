@@ -9,11 +9,11 @@ from flask import Flask, request, jsonify, abort
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 4096
 logging.basicConfig(level=logging.INFO)
-pool = ThreadPoolExecutor(2)
+pool = ThreadPoolExecutor(4)
 locks = [threading.Lock(), threading.Lock()]
-cache = {}
+read_locks = [threading.Lock(), threading.Lock()]
 LIMIT = 18
-FIELDS = 'To Cc Delivered-To X-Original-To Envelope-To X-Envelope-To Resent-To From Subject Date'
+FIELDS = 'To Cc Delivered-To X-Original-To Envelope-To X-Envelope-To Resent-To Bcc X-Original-Recipient Original-Recipient X-Forwarded-To X-Delivered-To X-Apple-Original-To From Subject Date'
 
 def credentials(i):
     def get(key):
@@ -39,6 +39,8 @@ def parse_headers(data):
             msg = BytesParser(policy=policy.default).parsebytes(raw, headersonly=True)
             values = [str(v) for k in FIELDS.split()[:-3] for v in msg.get_all(k, [])]
             recipients = {a.lower() for _, a in getaddresses(values, strict=False) if a}
+            for value in values:
+                recipients.update(re.findall(r"[a-z0-9._%+~-]+@[a-z0-9.-]+",value.lower()))
             rows.append(dict(uid=uid[1].decode(), recipients=sorted(recipients),
                              subject=str(msg.get('Subject',''))[:300],
                              sender=str(msg.get('From',''))[:200], date=str(msg.get('Date',''))))
@@ -46,35 +48,7 @@ def parse_headers(data):
             continue
     return sorted(rows,key=lambda r:int(r['uid']),reverse=True)
 
-def search_box(client, targets):
-    ids = set()
-    for target in sorted(targets):
-        # Some IMAP servers reject deeply nested OR expressions.
-        found = set()
-        accepted = 0
-        for key in ('TO','CC','HEADER Delivered-To','HEADER X-Original-To',
-                    'HEADER Envelope-To','HEADER X-Envelope-To','HEADER Resent-To'):
-            try:
-                status, data = client.uid('SEARCH', None, key, f'"{target}"')
-            except imaplib.IMAP4.abort:
-                raise
-            except imaplib.IMAP4.error:
-                status = 'BAD'
-            if status != 'OK':
-                app.logger.warning('search unsupported key=%s', key)
-                continue
-            accepted += 1
-            found.update(int(x) for x in (data[0] or b'').split() if x.isdigit())
-        if not accepted:
-            raise ValueError('search refused')
-        ids.update(sorted(found)[-50:])
-    if not ids:
-        return []
-    app.logger.info('matched candidates=%d',len(ids))
-    return checked(client.uid('FETCH', ','.join(map(str, sorted(ids))),
-                              f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])'))
-
-def read_box(i, uid, version, targets=None):
+def read_box(i, uid, version, end=None):
     start = time.monotonic()
     user, password = credentials(i)
     def stage(name):
@@ -105,15 +79,15 @@ def read_box(i, uid, version, targets=None):
                 content = plain(content)
             return dict(text=content, partial=len(raw)>=262144)
         stage('headers')
-        if targets and total:
-            stage('search')
-            c.sock.settimeout(14)
-            data = search_box(c, targets)
-        else:
-            data = checked(c.fetch(f'{max(1,total-99)}:{total}', f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])')) if total else []
+        if version and version != current:
+            raise ValueError('stale')
+        high = min(total,end) if end else total
+        low = max(1,high-499)
+        data = checked(c.fetch(f'{low}:{high}', f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])')) if high else []
         rows = parse_headers(data)
         stage('done')
-        return dict(rows=rows,version=current,total=total)
+        return dict(rows=rows,version=current,total=total,cursor=low-1,
+                    scanned=len(rows), skipped=high-low+1-len(rows))
     finally:
         try:
             c.shutdown()
@@ -158,7 +132,10 @@ def api(i):
             abort(400)
     elif not isinstance(targets,list) or not 1<=len(targets)<=20 or not all(isinstance(t,str) and len(t)<=254 and re.fullmatch(r'[a-zA-Z0-9._%+~-]+@[a-zA-Z0-9.-]+',t) for t in targets):
         abort(400)
-    lock = locks[i-1]
+    end = payload.get('cursor')
+    if end is not None and (type(end) is not int or not 0<end<=4294967295 or not version.isdigit()):
+        abort(400)
+    lock = (read_locks if uid else locks)[i-1]
     if not lock.acquire(False):
         return {'error':'Hộp thư đang bận. Thử lại sau ít giây.'},429
     def task():
@@ -166,13 +143,10 @@ def api(i):
             if uid:
                 return read_box(i,uid,version)
             wanted = frozenset(t.lower() for t in targets)
-            stamp, previous, result = cache.get(i,(0,None,None))
-            if previous != wanted or result is None or time.monotonic()-stamp >= 12:
-                result = read_box(i,'','',wanted)
-                cache[i]=(time.monotonic(),wanted,result)
-            wanted = {t.lower() for t in targets}
-            rows = [dict(row,recipients=sorted(wanted.intersection(row['recipients']))) for row in result['rows'] if wanted.intersection(row['recipients'])]
-            return dict(rows=rows,scanned=result['total'],total=result['total'],version=result['version'])
+            result = read_box(i,'',version,end)
+            result['rows'] = [dict(row,recipients=sorted(wanted.intersection(row['recipients'])))
+                              for row in result['rows'] if wanted.intersection(row['recipients'])]
+            return result
         finally:
             lock.release()
     try:
