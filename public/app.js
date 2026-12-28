@@ -96,11 +96,8 @@ async function loadMail() {
     results.innerHTML = data.mails.length
       ? data.mails.map(renderMail).join("")
       : "";
-    const summary = (data.accounts || [data]).map((account, index) =>
-      `Hộp ${index + 1} có ${account.count} thư khớp trong ${account.scanned} thư`
-    ).join(". ");
     const status = data.mails.length ? `Tìm thấy ${data.mails.length} thư.` : "Không tìm thấy thư khớp.";
-    setMessage(`${status} ${data.mailbox} · ${summary}.`, data.mails.length ? "ok" : "info");
+    setMessage(`${status} ${data.mailbox} · Tổng ${data.scanned} thư.`, data.mails.length ? "ok" : "info");
     seconds = 30;
   } catch (error) {
     results.hidden = true;

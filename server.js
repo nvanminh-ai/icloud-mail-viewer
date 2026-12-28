@@ -53,18 +53,31 @@ function findMatchedTarget(parsed, targets) {
   return targets.find((target) => recipients.has(target)) || "";
 }
 
+async function searchTargetUids(client, target) {
+  const criteria = [{ to: target }, { cc: target }, { bcc: target }];
+  try {
+    const hits = await client.search({ or: criteria }, { uid: true });
+    if (Array.isArray(hits)) return hits;
+  } catch (error) {
+    if (!["BAD", "NO"].includes(error.responseStatus)) throw error;
+  }
+
+  const hits = new Set();
+  for (const criterion of criteria) {
+    const result = await client.search(criterion, { uid: true });
+    if (!Array.isArray(result)) {
+      throw Object.assign(new Error("IMAP UID SEARCH khong duoc ho tro tren may chu."), { status: 502 });
+    }
+    for (const uid of result) hits.add(uid);
+  }
+  return [...hits];
+}
+
 async function findCandidates(client, targets) {
   const ids = new Set();
   for (const target of targets) {
-    const or = recipientFields.map((field) => ({ header: { [field]: target } }));
-    try {
-      const hits = await client.search({ or }, { uid: true });
-      if (!Array.isArray(hits)) return null;
-      for (const uid of hits) ids.add(uid);
-    } catch (error) {
-      if (!["BAD", "NO"].includes(error.responseStatus)) throw error;
-      return null;
-    }
+    const hits = await searchTargetUids(client, target);
+    for (const uid of hits) ids.add(uid);
   }
   return [...ids].sort((a, b) => b - a);
 }
@@ -177,47 +190,32 @@ async function scanMailbox(targets, auth) {
     }
 
     const candidates = await findCandidates(client, targets);
-    const selected = new Set();
-    let scanned = candidates ? total : 0;
-    // If SEARCH is unsupported, walk headers from newest to oldest.
-    for (let offset = 0; offset < (candidates?.length ?? total); offset += 200) {
-      const end = total - offset;
-      const range = candidates
-        ? candidates.slice(offset, offset + 200).join(",")
-        : Math.max(1, end - 199) + ":" + end;
-      const batch = [];
-      for await (const msg of client.fetch(range, { headers: true, uid: true }, { uid: !!candidates })) {
-        if (!candidates) scanned++;
-        const header = await simpleParser(msg.headers);
-        if (findMatchedTarget(header, targets)) batch.push(msg.uid);
-      }
-      for (const uid of batch.sort((a, b) => b - a)) {
-        selected.add(uid);
-        if (selected.size >= fetchLimit) break;
-      }
-      if (selected.size >= fetchLimit) break;
-    }
-
     const mails = [];
-    const ids = [...selected].join(",");
-    const messages = ids ? client.fetch(ids, { source: true, uid: true }, { uid: true }) : [];
-    for await (const msg of messages) {
-      const parsed = await simpleParser(msg.source);
-      const matched = findMatchedTarget(parsed, targets);
+    const batchSize = Math.max(1, Math.min(fetchLimit, 50));
 
-      if (matched) {
-        mails.push({
-          uid: msg.uid,
-          matched,
-          from: parsed.from?.text || "",
-          to: parsed.to?.text || "",
-          cc: parsed.cc?.text || "",
-          subject: parsed.subject || "(Khong co tieu de)",
-          date: parsed.date ? parsed.date.toISOString() : "",
-          bodyType: parsed.html ? "html" : "text",
-          body: parsed.html || parsed.text || "",
-          attachments: (parsed.attachments || []).map((attachment) => attachment.filename).filter(Boolean),
-        });
+    for (let offset = 0; offset < candidates.length && mails.length < fetchLimit; offset += batchSize) {
+      const needed = fetchLimit - mails.length;
+      const slice = candidates.slice(offset, offset + Math.min(batchSize, needed));
+      if (!slice.length) break;
+
+      for await (const msg of client.fetch(slice.join(","), { source: true, uid: true }, { uid: true })) {
+        const parsed = await simpleParser(msg.source);
+        const matched = findMatchedTarget(parsed, targets);
+
+        if (matched) {
+          mails.push({
+            uid: msg.uid,
+            matched,
+            from: parsed.from?.text || "",
+            to: parsed.to?.text || "",
+            cc: parsed.cc?.text || "",
+            subject: parsed.subject || "(Khong co tieu de)",
+            date: parsed.date ? parsed.date.toISOString() : "",
+            bodyType: parsed.html ? "html" : "text",
+            body: parsed.html || parsed.text || "",
+            attachments: (parsed.attachments || []).map((attachment) => attachment.filename).filter(Boolean),
+          });
+        }
       }
     }
 
@@ -228,7 +226,7 @@ async function scanMailbox(targets, auth) {
       emails: targets,
       updatedAt: new Date().toISOString(),
       mailbox: mailboxName,
-      scanned,
+      scanned: total,
       count: mails.length,
       mails,
     };
