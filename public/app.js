@@ -96,8 +96,11 @@ async function loadMail() {
     results.innerHTML = data.mails.length
       ? data.mails.map(renderMail).join("")
       : "";
-    const emptyMessage = `Không tìm thấy thư nào khớp email đã nhập. Đã quét ${data.scanned ?? 0} thư trong ${data.mailbox || "INBOX"}.`;
-    setMessage(data.mails.length ? `Tìm thấy ${data.mails.length} thư.` : emptyMessage, data.mails.length ? "ok" : "info");
+    const summary = (data.accounts || [data]).map((account, index) =>
+      `Hộp ${index + 1} có ${account.count} thư khớp trong ${account.scanned} thư`
+    ).join(". ");
+    const status = data.mails.length ? `Tìm thấy ${data.mails.length} thư.` : "Không tìm thấy thư khớp.";
+    setMessage(`${status} ${data.mailbox} · ${summary}.`, data.mails.length ? "ok" : "info");
     seconds = 30;
   } catch (error) {
     results.hidden = true;

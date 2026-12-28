@@ -31,22 +31,42 @@ function parseTargets(input) {
     .filter(Boolean);
 }
 
-function getRawHeaders(parsed) {
-  if (!Array.isArray(parsed.headerLines)) return "";
-  return parsed.headerLines.map((header) => header.line || "").join("\n");
-}
+const recipientFields = [
+  "to", "cc", "bcc", "delivered-to", "x-original-to", "envelope-to",
+  "x-envelope-to", "x-forwarded-to", "resent-to", "resent-cc",
+];
 
 function findMatchedTarget(parsed, targets) {
-  const searchable = [
-    parsed.to?.text || "",
-    parsed.cc?.text || "",
-    parsed.bcc?.text || "",
-    getRawHeaders(parsed),
-  ]
-    .join("\n")
-    .toLowerCase();
+  const recipients = new Set();
+  for (const field of ["to", "cc", "bcc"]) {
+    for (const entry of parsed[field]?.value || []) {
+      for (const item of entry.group || [entry]) {
+        if (item.address) recipients.add(item.address.toLowerCase());
+      }
+    }
+  }
+  for (const { key, line } of parsed.headerLines || []) {
+    if (!recipientFields.slice(3).includes(key.toLowerCase())) continue;
+    const addresses = line.toLowerCase().match(/[a-z0-9.!#$%&'*+/=?^_\x60{|}~-]+@[a-z0-9.-]+/g);
+    for (const address of addresses || []) recipients.add(address);
+  }
+  return targets.find((target) => recipients.has(target)) || "";
+}
 
-  return targets.find((target) => searchable.includes(target)) || "";
+async function findCandidates(client, targets) {
+  const ids = new Set();
+  for (const target of targets) {
+    const or = recipientFields.map((field) => ({ header: { [field]: target } }));
+    try {
+      const hits = await client.search({ or }, { uid: true });
+      if (!Array.isArray(hits)) return null;
+      for (const uid of hits) ids.add(uid);
+    } catch (error) {
+      if (!["BAD", "NO"].includes(error.responseStatus)) throw error;
+      return null;
+    }
+  }
+  return [...ids].sort((a, b) => b - a);
 }
 
 function getRequestToken(req) {
@@ -123,6 +143,7 @@ async function fetchMailboxMessages(targets) {
   mails.sort((a, b) => new Date(b.date) - new Date(a.date));
   return {
     ...results[0],
+    accounts: results.map(({ scanned, count }) => ({ scanned, count })),
     scanned: results.reduce((sum, result) => sum + result.scanned, 0),
     count: mails.length,
     mails,
@@ -140,7 +161,7 @@ async function scanMailbox(targets, auth) {
 
   try {
     await client.connect();
-    const mailbox = await client.mailboxOpen(mailboxName);
+    const mailbox = await client.mailboxOpen(mailboxName, { readOnly: true });
     const total = mailbox.exists || 0;
 
     if (!total) {
@@ -155,13 +176,32 @@ async function scanMailbox(targets, auth) {
       };
     }
 
-    const start = Math.max(1, total - fetchLimit + 1);
-    const range = `${start}:*`;
-    const mails = [];
-    let scanned = 0;
+    const candidates = await findCandidates(client, targets);
+    const selected = new Set();
+    let scanned = candidates ? total : 0;
+    // If SEARCH is unsupported, walk headers from newest to oldest.
+    for (let offset = 0; offset < (candidates?.length ?? total); offset += 200) {
+      const end = total - offset;
+      const range = candidates
+        ? candidates.slice(offset, offset + 200).join(",")
+        : Math.max(1, end - 199) + ":" + end;
+      const batch = [];
+      for await (const msg of client.fetch(range, { headers: true, uid: true }, { uid: !!candidates })) {
+        if (!candidates) scanned++;
+        const header = await simpleParser(msg.headers);
+        if (findMatchedTarget(header, targets)) batch.push(msg.uid);
+      }
+      for (const uid of batch.sort((a, b) => b - a)) {
+        selected.add(uid);
+        if (selected.size >= fetchLimit) break;
+      }
+      if (selected.size >= fetchLimit) break;
+    }
 
-    for await (const msg of client.fetch(range, { source: true, uid: true })) {
-      scanned += 1;
+    const mails = [];
+    const ids = [...selected].join(",");
+    const messages = ids ? client.fetch(ids, { source: true, uid: true }, { uid: true }) : [];
+    for await (const msg of messages) {
       const parsed = await simpleParser(msg.source);
       const matched = findMatchedTarget(parsed, targets);
 
