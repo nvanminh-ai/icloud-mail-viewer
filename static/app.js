@@ -20,11 +20,29 @@ async function box(i,token,targets){
   const s=add(boxes,'section','')
   add(s,'h2','Hộp thư '+i)
   const state=add(s,'p','Đang kết nối…')
-  try{
-    const d=await call(i,token,{targets})
-    if(d.disabled){state.textContent='Chưa cấu hình hộp thư này';return}
-    state.textContent=d.rows.length+' thư khớp · Đã quét '+d.scanned+'/'+d.total+' thư'
-    for(const row of d.rows){
+  let cursor,version,total,scanned=0,skipped=0,stopped=false
+  const seen=new Set(), found=new Set()
+  const stop=add(s,'button','Dừng quét')
+  stop.onclick=()=>{stopped=true;stop.disabled=true;stop.textContent='Đang dừng…'}
+  async function scan(){
+   stopped=false
+   stop.hidden=false
+   stop.disabled=false
+   stop.textContent='Dừng quét'
+   more.hidden=true
+   try{
+    do{
+     if(!s.isConnected)return false
+     const d=await call(i,token,{targets,cursor,version})
+     total??=d.total
+     version=d.version
+     cursor=d.cursor
+     scanned+=d.scanned
+     skipped+=d.skipped||0
+     for(const row of d.rows){
+      if(seen.has(row.uid))continue
+      seen.add(row.uid)
+      row.recipients.forEach(t=>found.add(t))
       const a=add(s,'article','')
       const b=add(a,'button',row.subject||'(Không có tiêu đề)')
       add(a,'p',row.sender+' → '+row.recipients.join(', ')+' · '+row.date)
@@ -42,8 +60,17 @@ async function box(i,token,targets){
         finally{b.disabled=false}
       }
     }
+     state.textContent=seen.size+' thư khớp · Đã đọc '+scanned+'/'+total+' header'+(skipped?' · Bỏ qua '+skipped+' thư':'')
+    }while(cursor&&!stopped&&!targets.every(t=>found.has(t)))
+    more.hidden=!cursor
+    if(cursor)state.textContent+=stopped?' · Đã dừng':' · Đã tìm thấy'
     return true
-  }catch(e){state.textContent=error(e);return false}
+   }catch(e){state.textContent=error(e);more.hidden=false;return false}
+   finally{stop.hidden=true}
+  }
+  const more=add(s,'button','Tiếp tục quét')
+  more.onclick=()=>{clearTimeout(timer);auto.checked=false;found.clear();scan()}
+  return scan()
 }
 function schedule(){
   clearTimeout(timer)
