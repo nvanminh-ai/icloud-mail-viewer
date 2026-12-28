@@ -15,6 +15,7 @@ class Tests(unittest.TestCase):
         self.c.login.return_value=('OK',[])
         self.c.select.return_value=('OK',[b'1200'])
         self.c.response.return_value=('UIDVALIDITY',[b'12'])
+        self.c.uid.side_effect=lambda op,*args: ('OK',[b'91 92']) if op=='SEARCH' else self.c.fetch.return_value
         self.c.fetch.return_value=('OK',[(b'1 (UID 91 BODY',b'Delivered-To: Test@example.org\r\nSubject: Hello\r\n\r\n'),(b'2 (UID 92 BODY',b'To: other@example.org\r\n\r\n')])
 
     def post(self,i=1,**kw):
@@ -33,12 +34,15 @@ class Tests(unittest.TestCase):
         r=self.post().json
         self.assertEqual([x['uid'] for x in r['rows']],['91'])
         self.assertEqual(self.post(targets=['other@example.org']).json['rows'][0]['uid'],'92')
-        self.assertEqual(self.c.fetch.call_count,1)
-        self.assertEqual(self.c.fetch.call_args.args[0],'1101:1200')
-        self.c.uid.assert_not_called()
+        self.assertEqual(r['scanned'],1200)
+        self.assertEqual(self.c.uid.call_args.args[1],'91,92')
+        self.post(targets=['other@example.org'])
+        self.assertEqual(self.c.uid.call_count,4)
+        self.assertIn('HEADER Delivered-To "test@example.org"',self.c.uid.call_args_list[0].args[2])
         self.c.select.assert_called_with('INBOX',readonly=True)
 
     def test_html(self):
+        self.c.uid.side_effect=None
         self.c.uid.return_value=('OK',[(b'1',b'Content-Type: text/html\r\n\r\n<script>alert(1)</script><b>Hello</b>')])
         self.assertEqual(self.post(uid='91',version='12').json['text'],'Hello')
 
@@ -75,4 +79,18 @@ class Tests(unittest.TestCase):
 
     def test_optional_second(self):
         del os.environ['ICLOUD_EMAIL_2'],os.environ['ICLOUD_APP_PASSWORD_2']
-        self.assertTrue(self.post(2).json['disabled'])
+        self.assertEqual(self.post(2).status_code,503)
+
+    def test_no_hits(self):
+        self.c.uid.side_effect=lambda *a: ('OK',[b''])
+        self.assertEqual(self.post().json['rows'],[])
+        self.assertEqual(self.c.uid.call_count,1)
+
+    def test_invalid_search(self):
+        self.assertEqual(self.post(targets=['a"b@example.org']).status_code,400)
+        self.c.uid.assert_not_called()
+
+    def test_limit_per_target(self):
+        self.c.uid.side_effect=lambda op,*a: ('OK',[b' '.join(str(i).encode() for i in range(1,101))]) if op=='SEARCH' else ('OK',[])
+        self.post()
+        self.assertEqual(self.c.uid.call_args.args[1],','.join(map(str,range(51,101))))

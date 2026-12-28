@@ -46,7 +46,20 @@ def parse_headers(data):
             continue
     return sorted(rows,key=lambda r:int(r['uid']),reverse=True)
 
-def read_box(i, uid, version):
+def search_box(client, targets):
+    ids = set()
+    for target in sorted(targets):
+        terms = [f'HEADER {key} "{target}"' for key in FIELDS.split()[:-3]]
+        query = 'OR ' * (len(terms)-1) + ' '.join(terms)
+        data = checked(client.uid('SEARCH', None, query))
+        found = sorted({int(x) for x in (data[0] or b'').split() if x.isdigit()})
+        ids.update(found[-50:])
+    if not ids:
+        return []
+    return checked(client.uid('FETCH', ','.join(map(str, sorted(ids))),
+                              f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])'))
+
+def read_box(i, uid, version, targets=None):
     start = time.monotonic()
     user, password = credentials(i)
     def stage(name):
@@ -77,7 +90,12 @@ def read_box(i, uid, version):
                 content = plain(content)
             return dict(text=content, partial=len(raw)>=262144)
         stage('headers')
-        data = checked(c.fetch(f'{max(1,total-99)}:{total}', f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])')) if total else []
+        if targets and total:
+            stage('search')
+            c.sock.settimeout(14)
+            data = search_box(c, targets)
+        else:
+            data = checked(c.fetch(f'{max(1,total-99)}:{total}', f'(UID BODY.PEEK[HEADER.FIELDS ({FIELDS})])')) if total else []
         rows = parse_headers(data)
         stage('done')
         return dict(rows=rows,version=current,total=total)
@@ -111,7 +129,7 @@ def api(i):
         abort(404)
     creds = credentials(i)
     if not any(creds) and i==2:
-        return {'disabled':True}
+        return {'error':'Hộp thư 2 chưa được cấu hình trên Render.'},503
     if not all(creds):
         return {'error':'Thiếu cấu hình tài khoản.'},503
     payload = request.get_json()
@@ -123,7 +141,7 @@ def api(i):
     if uid:
         if not re.fullmatch('[1-9][0-9]{0,9}',uid):
             abort(400)
-    elif not isinstance(targets,list) or not 1<=len(targets)<=20 or not all(isinstance(t,str) and re.fullmatch(r'[^\s@,]+@[^\s@,]+',t) for t in targets):
+    elif not isinstance(targets,list) or not 1<=len(targets)<=20 or not all(isinstance(t,str) and len(t)<=254 and re.fullmatch(r'[a-zA-Z0-9._%+~-]+@[a-zA-Z0-9.-]+',t) for t in targets):
         abort(400)
     lock = locks[i-1]
     if not lock.acquire(False):
@@ -132,13 +150,14 @@ def api(i):
         try:
             if uid:
                 return read_box(i,uid,version)
-            stamp, result = cache.get(i,(0,None))
-            if result is None or time.monotonic()-stamp >= 12:
-                result = read_box(i,'','')
-                cache[i]=(time.monotonic(),result)
+            wanted = frozenset(t.lower() for t in targets)
+            stamp, previous, result = cache.get(i,(0,None,None))
+            if previous != wanted or result is None or time.monotonic()-stamp >= 12:
+                result = read_box(i,'','',wanted)
+                cache[i]=(time.monotonic(),wanted,result)
             wanted = {t.lower() for t in targets}
             rows = [dict(row,recipients=sorted(wanted.intersection(row['recipients']))) for row in result['rows'] if wanted.intersection(row['recipients'])]
-            return dict(rows=rows,scanned=len(result['rows']),total=result['total'],version=result['version'])
+            return dict(rows=rows,scanned=result['total'],total=result['total'],version=result['version'])
         finally:
             lock.release()
     try:
