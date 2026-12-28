@@ -13,6 +13,10 @@ services:
         sync: false
       - key: ICLOUD_APP_PASSWORD
         sync: false
+      - key: ICLOUD_EMAIL_2
+        sync: false
+      - key: ICLOUD_APP_PASSWORD_2
+        sync: false
       - key: VIEW_TOKEN
         sync: false
       - key: FETCH_LIMIT

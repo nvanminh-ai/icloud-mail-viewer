@@ -49,13 +49,6 @@ function findMatchedTarget(parsed, targets) {
   return targets.find((target) => searchable.includes(target)) || "";
 }
 
-function requireServerConfig() {
-  if (!process.env.ICLOUD_EMAIL || !process.env.ICLOUD_APP_PASSWORD) {
-    return "Server chua cau hinh ICLOUD_EMAIL hoac ICLOUD_APP_PASSWORD.";
-  }
-  return "";
-}
-
 function getRequestToken(req) {
   const authorization = req.get("authorization") || "";
   const bearer = authorization.match(/^Bearer\s+(.+)$/i)?.[1] || "";
@@ -114,22 +107,35 @@ function buildMailErrorDetail(error) {
   return [...new Set(parts)].join(" ");
 }
 
-async function fetchMailboxMessages(targets, options = {}) {
-  const configError = requireServerConfig();
-  if (configError) {
-    const error = new Error(configError);
-    error.status = 500;
-    throw error;
-  }
+async function fetchMailboxMessages(targets) {
+  const accounts = [""];
+  if (process.env.ICLOUD_EMAIL_2 || process.env.ICLOUD_APP_PASSWORD_2) accounts.push("_2");
+  const credentials = accounts.map((suffix) => {
+    const user = process.env[`ICLOUD_EMAIL${suffix}`];
+    const pass = process.env[`ICLOUD_APP_PASSWORD${suffix}`];
+    if (!user || !pass) {
+      throw Object.assign(new Error(`Thieu ICLOUD_EMAIL${suffix} hoac ICLOUD_APP_PASSWORD${suffix}.`), { status: 500 });
+    }
+    return { user, pass };
+  });
+  const results = await Promise.all(credentials.map((auth) => scanMailbox(targets, auth)));
+  const mails = results.flatMap((result) => result.mails);
+  mails.sort((a, b) => new Date(b.date) - new Date(a.date));
+  return {
+    ...results[0],
+    scanned: results.reduce((sum, result) => sum + result.scanned, 0),
+    count: mails.length,
+    mails,
+  };
+}
 
+async function scanMailbox(targets, auth) {
   const client = new ImapFlow({
     host: "imap.mail.me.com",
     port: 993,
     secure: true,
-    auth: {
-      user: process.env.ICLOUD_EMAIL,
-      pass: process.env.ICLOUD_APP_PASSWORD,
-    },
+    auth,
+    logger: false,
   });
 
   try {
@@ -159,7 +165,7 @@ async function fetchMailboxMessages(targets, options = {}) {
       const parsed = await simpleParser(msg.source);
       const matched = findMatchedTarget(parsed, targets);
 
-      if (matched || options.includeAll) {
+      if (matched) {
         mails.push({
           uid: msg.uid,
           matched,
