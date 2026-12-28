@@ -22,7 +22,7 @@ async function box(i,token,targets){
   const state=add(s,'p','Đang kết nối…')
   try{
     const d=await call(i,token,{targets})
-    if(d.disabled){s.remove();return}
+    if(d.disabled){state.textContent='Chưa cấu hình hộp thư này';return}
     state.textContent=d.rows.length+' thư khớp · Đã quét '+d.scanned+'/'+d.total+' thư'
     for(const row of d.rows){
       const a=add(s,'article','')
